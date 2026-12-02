@@ -45,3 +45,4 @@ class AppSettings:
     spreadsheet_auto_sync_on_start: bool = False
     spreadsheet_update_existing: bool = True
     spreadsheet_col_battletag: int = -1
+    mask_emails: bool = True

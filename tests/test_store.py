@@ -109,3 +109,17 @@ def test_settings_persistence(tmp_path):
     settings = AppSettings(bnet_install_dir="abc", login_timeout_sec=44)
     store.save_settings(settings)
     assert store.load_settings() == settings
+
+
+def test_email_masking_defaults_to_on_for_legacy_settings_and_persists_opt_out(tmp_path):
+    store = AccountStore(tmp_path)
+    assert store.load_settings().mask_emails is True
+    store.settings_path.write_text('{"login_timeout_sec": 44}', encoding="utf-8")
+    settings = store.load_settings()
+    assert settings.mask_emails is True
+    assert settings.login_timeout_sec == 44
+
+    settings.mask_emails = False
+    store.save_settings(settings)
+    assert json.loads(store.settings_path.read_text(encoding="utf-8"))["mask_emails"] is False
+    assert AccountStore(tmp_path).load_settings() == settings

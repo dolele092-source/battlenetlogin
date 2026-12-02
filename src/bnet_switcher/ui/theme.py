@@ -5,6 +5,7 @@ QLineEdit, QTextEdit, QSpinBox, QComboBox, QTableWidget, QListWidget { backgroun
 QPushButton { background: #1e293b; border: 1px solid #334155; border-radius: 6px; padding: 8px 13px; }
 QPushButton:hover { border-color: #00aeff; background: #24344f; }
 QPushButton#Primary { background: #007fbd; border-color: #00aeff; font-weight: bold; }
+QPushButton#MaskEmails:checked { background: #123552; border-color: #00aeff; }
 QPushButton#Danger { color: #fecaca; }
 QHeaderView::section { background: #131c31; color: #94a3b8; padding: 8px; border: 0; border-bottom: 1px solid #334155; }
 QTableWidget { gridline-color: #1e293b; alternate-background-color: #10192b; }

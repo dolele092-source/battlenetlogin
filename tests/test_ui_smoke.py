@@ -1,3 +1,4 @@
+import json
 import os
 from datetime import datetime
 from time import monotonic
@@ -7,7 +8,7 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QCoreApplication, QEvent, Qt
 from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import QApplication, QInputDialog, QLineEdit, QMessageBox, QPushButton
 from bnet_switcher.core.auto_login import BattleTagBatchItem, BattleTagBatchResult, EXCLUDED_ACCOUNT_MESSAGE
@@ -20,7 +21,7 @@ from bnet_switcher.core.spreadsheet_sync import (
     upsert_account_to_spreadsheet,
 )
 from bnet_switcher.ui import main_window as main_window_module
-from bnet_switcher.ui.main_window import MainWindow
+from bnet_switcher.ui.main_window import MainWindow, mask_email
 from bnet_switcher.ui.dialogs import AccountDialog, BattleTagExtractDialog, SettingsDialog
 from bnet_switcher.ui.worker import ActionWorker
 
@@ -57,7 +58,7 @@ def test_widgets_filter_import_isolated(tmp_path, monkeypatch):
     assert window.filter_accounts("hidden@example.com") == []
     assert [a.nickname for a in window.filter_accounts("wow")] == ["Alpha"]
     assert [a.nickname for a in window.filter_accounts("", favorites=True)] == ["Beta"]
-    assert window.active.text() == "활성 계정: Alpha (alpha@example.com)"
+    assert window.active.text() == "활성 계정: Alpha (al***@e******.com)"
     window.search.setText("herotag#12345")
     assert window.table.rowCount() == 1
     assert window.table.item(0, 3).text() == "HeroTag#12345"
@@ -224,6 +225,193 @@ def add_window(tmp_path):
         window.worker.wait(5000)
         app.processEvents()
     window.close()
+    window.deleteLater()
+    QCoreApplication.sendPostedEvents(window, QEvent.DeferredDelete)
+
+
+@pytest.mark.parametrize(("email", "masked"), [
+    ("player123@gmail.com", "pl*******@g****.com"),
+    ("ab@xy.net", "a*@x*.net"),
+    ("a@x.io", "*@*.io"),
+    ("hero@sub.game.dev", "he**@s*******.dev"),
+    ("xy@localhost", "x*@l********"),
+    ("한글이름@호스트.한국", "한글**@호**.한국"),
+    ("", ""),
+    ("no-at-sign", "**********"),
+    ("a@@x.io", "*******"),
+    ("@x.io", "*****"),
+    ("ab@a..io", "********"),
+    ("a@x.invalid/path", "****************"),
+])
+def test_mask_email(email, masked):
+    assert mask_email(email) == masked
+
+
+def account_cell(window, account, column):
+    return next(
+        item for row in range(window.table.rowCount())
+        if (item := window.table.item(row, column)).data(Qt.UserRole) == account.id
+    )
+
+
+def click_account_cell(window, account, column, click=QTest.mouseClick):
+    item = account_cell(window, account, column)
+    click(window.table.viewport(), Qt.LeftButton, pos=window.table.visualItemRect(item).center())
+
+
+def test_battletag_cell_copies_and_empty_cell_keeps_clipboard(add_window, monkeypatch):
+    window = add_window
+    store = window.store
+    player = store.add_account(Account.create(
+        "Player", "player@example.com", encrypted_password="encrypted", battletag="홍길동#12345",
+    ))
+    empty = store.add_account(Account.create("Empty", "empty@example.com", encrypted_password="encrypted"))
+    window.refresh()
+    window.show()
+    clipboard = Mock()
+    switch = Mock()
+    monkeypatch.setattr(main_window_module, "QApplication", Mock(clipboard=Mock(return_value=clipboard)))
+    monkeypatch.setattr(window, "switch", switch)
+
+    assert account_cell(window, player, 3).toolTip() == "클릭하여 배틀태그 복사"
+    assert not account_cell(window, empty, 3).toolTip()
+    click_account_cell(window, player, 3)
+    assert window.message.text() == "배틀태그 복사됨: 홍길동#12345"
+    click_account_cell(window, empty, 3)
+    clipboard.setText.assert_called_once_with("홍길동#12345")
+    assert window.message.text() == "배틀태그 복사됨: 홍길동#12345"
+
+    click_account_cell(window, player, 3)
+    double_clicked = QSignalSpy(window.table.itemDoubleClicked)
+    click_account_cell(window, player, 3, QTest.mouseDClick)
+    assert double_clicked.count() == 1
+    switch.assert_not_called()
+
+
+def test_email_mask_reveals_one_row_and_persists_global_toggle(add_window):
+    window = add_window
+    store = window.store
+    player = store.add_account(Account.create("Player", "player123@gmail.com", encrypted_password="encrypted"))
+    other = store.add_account(Account.create("Other", "plover@example.net", encrypted_password="encrypted"))
+    settings = store.load_settings()
+    settings.last_active_account_id = player.id
+    store.save_settings(settings)
+    window.refresh()
+    window.show()
+    window.table.sortItems(4, Qt.AscendingOrder)
+
+    player_mask = "pl*******@g****.com"
+    other_mask = "pl****@e******.net"
+    button = window.mask_email_button
+    assert button.text() == "이메일 가리기" and button.isChecked()
+    assert account_cell(window, player, 4).text() == player_mask
+    assert account_cell(window, other, 4).text() == other_mask
+    assert account_cell(window, player, 4).toolTip() == "클릭하여 이메일 보기"
+    assert window.active.text() == f"활성 계정: Player ({player_mask})"
+    saved_settings = store.settings_path.read_bytes()
+
+    window.search.setText(player.email.upper())
+    assert window.table.rowCount() == 1 and window.table.item(0, 4).text() == player_mask
+    window.search.clear()
+    click_account_cell(window, player, 4)
+    assert window.selected_account() == player and window.table.currentColumn() == 4
+    assert account_cell(window, player, 4).text() == player.email
+    assert account_cell(window, other, 4).text() == other_mask
+    assert account_cell(window, player, 4).toolTip() == "클릭하여 이메일 가리기"
+    assert window.active.text() == f"활성 계정: Player ({player.email})"
+    assert store.settings_path.read_bytes() == saved_settings
+
+    click_account_cell(window, player, 4)
+    assert window.selected_account() == player
+    assert account_cell(window, player, 4).text() == player_mask
+    assert account_cell(window, player, 4).toolTip() == "클릭하여 이메일 보기"
+    assert window.active.text() == f"활성 계정: Player ({player_mask})"
+
+    click_account_cell(window, other, 4)
+    assert window._revealed_email_ids == {other.id}
+    button.click()
+    assert not button.isChecked() and not window._revealed_email_ids
+    click_account_cell(window, other, 4)
+    assert not window._revealed_email_ids
+    assert account_cell(window, player, 4).text() == player.email
+    assert account_cell(window, other, 4).text() == other.email
+    assert not account_cell(window, player, 4).toolTip()
+    assert window.active.text() == f"활성 계정: Player ({player.email})"
+    assert json.loads(store.settings_path.read_text(encoding="utf-8"))["mask_emails"] is False
+
+    reopened = MainWindow(AccountStore(store.root))
+    try:
+        assert not reopened.mask_email_button.isChecked()
+        assert account_cell(reopened, player, 4).text() == player.email
+        assert reopened.active.text() == f"활성 계정: Player ({player.email})"
+    finally:
+        reopened.close()
+        reopened.deleteLater()
+        QCoreApplication.sendPostedEvents(reopened, QEvent.DeferredDelete)
+
+    button.click()
+    assert button.isChecked() and store.load_settings().mask_emails
+    assert account_cell(window, other, 4).text() == other_mask
+    assert window.active.text() == f"활성 계정: Player ({player_mask})"
+
+
+def test_email_mask_also_covers_imported_nickname_that_equals_email(add_window):
+    window = add_window
+    store = window.store
+    account = store.add_account(Account.create("USER@EXAMPLE.COM", "user@example.com", encrypted_password="encrypted"))
+    settings = store.load_settings()
+    settings.last_active_account_id = account.id
+    store.save_settings(settings)
+    window.refresh()
+
+    assert account_cell(window, account, 2).text() == "us**@e******.com"
+    assert window.active.text() == "활성 계정: us**@e******.com (us**@e******.com)"
+    window.mask_email_button.click()
+    assert account_cell(window, account, 2).text() == account.nickname
+
+
+def test_email_mask_save_failure_keeps_last_saved_state(add_window, monkeypatch):
+    window = add_window
+    account = window.store.add_account(Account.create("Player", "player@example.com", encrypted_password="encrypted"))
+    window.refresh()
+    monkeypatch.setattr(window.store, "save_settings", Mock(side_effect=OSError("isolated failure")))
+
+    window.mask_email_button.click()
+
+    assert window.mask_email_button.isChecked()
+    assert account_cell(window, account, 4).text() == "pl****@e******.com"
+    assert window.message.text() == "이메일 가리기 설정을 저장하지 못했습니다."
+
+
+def test_only_data_columns_can_switch_on_double_click(add_window, monkeypatch):
+    window = add_window
+    account = window.store.add_account(Account.create("Player", "player@example.com", encrypted_password="encrypted"))
+    window.refresh()
+    window.show()
+    switch = Mock()
+    monkeypatch.setattr(window, "switch", switch)
+
+    for column in range(window.table.columnCount()):
+        switch.reset_mock()
+        item = account_cell(window, account, column)
+        window.table.itemDoubleClicked.emit(item)
+        if column in (2, 5, 6, 7):
+            switch.assert_called_once_with()
+        else:
+            switch.assert_not_called()
+
+    switch.reset_mock()
+    click_account_cell(window, account, 4)
+    double_clicked = QSignalSpy(window.table.itemDoubleClicked)
+    click_account_cell(window, account, 4, QTest.mouseDClick)
+    assert double_clicked.count() == 1
+    del double_clicked
+    switch.assert_not_called()
+
+    window.mask_email_button.click()
+    click_account_cell(window, account, 4)
+    click_account_cell(window, account, 4, QTest.mouseDClick)
+    switch.assert_called_once_with()
 
 
 def fill_add_dialog(monkeypatch, *, favorite=False, write_to_file=True):

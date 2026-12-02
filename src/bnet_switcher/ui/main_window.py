@@ -27,6 +27,22 @@ def format_last_login(timestamp):
         return "-"
 
 
+def mask_email(email: str) -> str:
+    local, separator, domain = email.partition("@")
+    if (not separator or not local or any(char.isspace() for char in local)
+            or not all(label.replace("-", "").isalnum() for label in domain.split("."))):
+        return "*" * len(email)
+
+    local_prefix = min(2, len(local) - 1)
+    masked_local = local[:local_prefix] + "*" * (len(local) - local_prefix)
+    domain_name, dot, tld = domain.rpartition(".")
+    if not dot:
+        domain_name, tld = domain, ""
+    domain_prefix = min(1, len(domain_name) - 1)
+    masked_domain = domain_name[:domain_prefix] + "*" * (len(domain_name) - domain_prefix)
+    return f"{masked_local}@{masked_domain}{dot}{tld}"
+
+
 class MainWindow(QMainWindow):
     def __init__(self, store=None, sessions=None, parent=None):
         super().__init__(parent)
@@ -35,6 +51,8 @@ class MainWindow(QMainWindow):
         self.service = AutoLoginService(store, sessions) if store and sessions else None
         self.accounts = store.list_accounts() if store else []
         self.favorite_only = False
+        self.mask_emails = True
+        self._revealed_email_ids: set[str] = set()
         self.worker = None
         self.work_completion = None
         self.setWindowTitle("Battle.net 계정 전환기")
@@ -46,10 +64,19 @@ class MainWindow(QMainWindow):
         title = QLabel("Battle.net 계정 전환기"); title.setStyleSheet("font-size:20pt;font-weight:700;color:#f8fafc")
         self.search = QLineEdit(); self.search.setPlaceholderText("별명, 배틀태그, 이메일, 태그 검색..."); self.search.textChanged.connect(self.refresh)
         self.fav_button = QPushButton("★ 즐겨찾기만"); self.fav_button.setCheckable(True); self.fav_button.clicked.connect(self.toggle_favorites)
+        self.mask_email_button = QPushButton("이메일 가리기")
+        self.mask_email_button.setObjectName("MaskEmails")
+        self.mask_email_button.setCheckable(True)
+        self.mask_email_button.setToolTip("이메일 모자이크 켜기/끄기")
+        self.mask_email_button.clicked.connect(self.toggle_email_mask)
         add = QPushButton("+ 계정 추가"); add.clicked.connect(self.add_account)
         imp = QPushButton("기존 계정 가져오기"); imp.clicked.connect(self.import_accounts)
         settings = QPushButton("설정"); settings.clicked.connect(self.edit_settings)
-        header.addWidget(title); header.addStretch(1); header.addWidget(self.search,2); header.addWidget(self.fav_button); header.addWidget(add); header.addWidget(imp); header.addWidget(settings)
+        header.addWidget(title)
+        header.addStretch(1)
+        header.addWidget(self.search, 2)
+        for widget in (self.fav_button, self.mask_email_button, add, imp, settings):
+            header.addWidget(widget)
         layout.addLayout(header)
 
         spreadsheet_actions = QHBoxLayout()
@@ -67,7 +94,9 @@ class MainWindow(QMainWindow):
         spreadsheet_actions.addWidget(self.extract_battletag_button)
         spreadsheet_actions.addStretch(1)
         layout.addLayout(spreadsheet_actions)
-        self.work_sensitive_widgets = [add, imp, settings, self.link_spreadsheet_button, self.extract_battletag_button]
+        self.work_sensitive_widgets = [
+            self.mask_email_button, add, imp, settings, self.link_spreadsheet_button, self.extract_battletag_button,
+        ]
         self.table = QTableWidget(0, 8)
         self.table.setHorizontalHeaderLabels(["★", "제외", "별명", "배틀태그", "이메일", "태그", "상태", "마지막 로그인"])
         self.table.setColumnWidth(0, 42)
@@ -88,6 +117,7 @@ class MainWindow(QMainWindow):
             self.work_sensitive_widgets.append(button)
         layout.addLayout(actions)
         status=QHBoxLayout(); self.active=QLabel("활성 계정: 없음"); self.message=QLabel("계정을 선택해 주세요.")
+        self.active.setTextFormat(Qt.PlainText)
         self.progress=QProgressBar(); self.progress.setRange(0,0); self.progress.hide()
         self.cancel=QPushButton("작업 취소"); self.cancel.setEnabled(False); self.cancel.clicked.connect(self.cancel_work)
         status.addWidget(self.active); status.addWidget(self.message,1); status.addWidget(self.progress); status.addWidget(self.cancel)
@@ -103,15 +133,32 @@ class MainWindow(QMainWindow):
         return [a for a in self.accounts if a.encrypted_password and (not favorites or a.favorite)
                 and self._matches_search(a, query)]
 
+    def _display_identity(self, account):
+        if not self.mask_emails or account.id in self._revealed_email_ids:
+            return account.nickname, account.email
+        email = mask_email(account.email)
+        # Battle.net's imported records can use the email itself as their nickname.
+        nickname = email if account.nickname.casefold() == account.email.casefold() else account.nickname
+        return nickname, email
+
     def refresh(self, *_):
         current = self.table.currentItem()
         selected = (current.data(Qt.UserRole), current.column()) if current and current.isSelected() else None
         active_account = None
         if self.store:
             self.accounts = self.store.list_accounts()
-            active_id = self.store.load_settings().last_active_account_id
-            active_account = next((account for account in self.accounts if account.id == active_id), None)
-        active_name = f"{active_account.nickname} ({active_account.email})" if active_account else "없음"
+            settings = self.store.load_settings()
+            mask_emails = settings.mask_emails is not False
+            if self.mask_emails != mask_emails:
+                self._revealed_email_ids.clear()
+                self.mask_emails = mask_emails
+            active_account = next((a for a in self.accounts if a.id == settings.last_active_account_id), None)
+        self.mask_email_button.setChecked(self.mask_emails)
+        self.mask_email_button.setEnabled(self.store is not None and self.worker is None)
+        active_name = "없음"
+        if active_account:
+            nickname, email = self._display_identity(active_account)
+            active_name = f"{nickname} ({email})"
         self.active.setText(f"활성 계정: {active_name}")
         self._refresh_spreadsheet_button()
         self.extract_battletag_button.setEnabled(self.service is not None and self.worker is None)
@@ -119,8 +166,9 @@ class MainWindow(QMainWindow):
         self.table.setSortingEnabled(False); self.table.setRowCount(len(rows))
         for row,a in enumerate(rows):
             status = "세션 저장됨" if a.has_session else ("비밀번호 저장됨" if a.excluded else "자동입력 준비")
+            nickname, email = self._display_identity(a)
             values = ["★" if a.favorite else "☆", "☑" if a.excluded else "☐",
-                      a.nickname, a.battletag, a.email, ", ".join(a.tags),
+                      nickname, a.battletag, email, ", ".join(a.tags),
                       status, format_last_login(a.last_login_at)]
             for col,value in enumerate(values):
                 item=QTableWidgetItem(value); item.setData(Qt.UserRole,a.id); self.table.setItem(row,col,item)
@@ -129,6 +177,12 @@ class MainWindow(QMainWindow):
             exclusion.setTextAlignment(Qt.AlignCenter)
             exclusion.setToolTip("클릭하여 제외 해제" if a.excluded
                                  else "클릭하여 배틀태그 추출 및 자동 로그인에서 제외")
+            if a.battletag:
+                self.table.item(row, 3).setToolTip("클릭하여 배틀태그 복사")
+            if self.mask_emails:
+                self.table.item(row, 4).setToolTip(
+                    "클릭하여 이메일 가리기" if a.id in self._revealed_email_ids else "클릭하여 이메일 보기",
+                )
         self.table.setSortingEnabled(True)
         if selected and not self._select_account_row(*selected):
             self.table.clearSelection()
@@ -151,12 +205,41 @@ class MainWindow(QMainWindow):
 
     def toggle_favorites(self, checked): self.favorite_only=checked; self.refresh()
 
+    def toggle_email_mask(self, checked):
+        if self.store is None or self.worker is not None:
+            self.mask_email_button.setChecked(self.mask_emails)
+            return
+        try:
+            settings = self.store.load_settings()
+            settings.mask_emails = checked
+            self.store.save_settings(settings)
+        except (OSError, ValueError):
+            self.mask_email_button.setChecked(self.mask_emails)
+            self.message.setText("이메일 가리기 설정을 저장하지 못했습니다.")
+            return
+        self._revealed_email_ids.clear()
+        self.refresh()
+
     def _account_cell_clicked(self, item):
         column = item.column()
-        if self.store is None or self.worker is not None or column not in (0, 1):
+        if self.store is None or self.worker is not None or column not in (0, 1, 3, 4):
+            return
+        if column == 4 and not self.mask_emails:
             return
         account = self.store.get_account(item.data(Qt.UserRole))
         if account is None:
+            return
+        if column == 3:
+            if account.battletag:
+                QApplication.clipboard().setText(account.battletag)
+                self.message.setText(f"배틀태그 복사됨: {account.battletag}")
+            return
+        if column == 4:
+            if account.id in self._revealed_email_ids:
+                self._revealed_email_ids.remove(account.id)
+            else:
+                self._revealed_email_ids.add(account.id)
+            self.refresh()
             return
         if column == 0:
             account.favorite = not account.favorite
@@ -173,7 +256,8 @@ class MainWindow(QMainWindow):
         self._select_account_row(account.id, column)
 
     def _account_cell_double_clicked(self, item):
-        if item.column() >= 2:
+        column = item.column()
+        if column in (2, 5, 6, 7) or (column == 4 and not self.mask_emails):
             self.switch()
 
     def add_account(self):
