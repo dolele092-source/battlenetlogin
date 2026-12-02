@@ -1,4 +1,4 @@
-"""Import linked spreadsheets and write BattleTags back to their source rows."""
+"""Import linked spreadsheets and write accounts and BattleTags back to them."""
 
 import codecs
 import csv
@@ -12,15 +12,16 @@ import warnings
 from collections import Counter
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from stat import S_IWRITE
 
 import msoffcrypto
 from openpyxl import load_workbook
 
 from .auto_login import BATTLETAG_PATTERN
 from .models import Account, AppSettings
-from .store import AccountStore
+from .store import AccountStore, default_data_dir
 
 
 OOXML_EXTENSIONS = {".xlsx", ".xlsm"}
@@ -93,7 +94,7 @@ class WriteBackResult:
     backup_path: Path
 
 
-def normalize_rows(value) -> list[list[str]]:
+def normalize_rows(value, *, trim=True) -> list[list[str]]:
     if value is None:
         return []
     if not isinstance(value, (list, tuple)):
@@ -111,15 +112,17 @@ def normalize_rows(value) -> list[list[str]]:
             else:
                 cells.append(str(cell))
         rows.append(cells)
-    while rows and not any(cell.strip() for cell in rows[-1]):
+    while trim and rows and not any(cell.strip() for cell in rows[-1]):
         rows.pop()
     return rows
 
 
-def _csv_rows(path: Path):
+def _csv_rows(path: Path, *, writable=False):
     try:
         content = path.read_bytes()
-    except OSError:
+    except OSError as exc:
+        if writable and _file_is_locked(exc):
+            raise SpreadsheetError(FILE_LOCKED_MESSAGE) from None
         raise SpreadsheetError("CSV 파일을 읽을 수 없습니다.") from None
     utf8 = "utf-8-sig" if content.startswith(codecs.BOM_UTF8) else "utf-8"
     for encoding in (utf8, "euc-kr", "cp949"):
@@ -431,6 +434,8 @@ def sync_accounts_from_rows(
 
 def _source_stamp(path):
     stat = path.stat()
+    if not stat.st_mode & S_IWRITE:
+        raise SpreadsheetError(FILE_LOCKED_MESSAGE)
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
 
 
@@ -439,35 +444,55 @@ def _check_source(path, stamp):
         raise SpreadsheetError("작업 중 원본 파일이 변경되었습니다. 다시 시도해 주세요.")
 
 
-def _backup_spreadsheet(path, directory, stamp):
-    try:
-        directory.mkdir(parents=True, exist_ok=True)
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-        backup = directory / f"battletag-{timestamp}-{path.name}"
-        _check_source(path, stamp)
-        with tempfile.NamedTemporaryFile(dir=directory, suffix=".tmp", delete=False) as file:
-            temporary = Path(file.name)
-        try:
-            shutil.copy2(path, temporary)
-            _check_source(path, stamp)
-            os.replace(temporary, backup)
-        finally:
-            temporary.unlink(missing_ok=True)
-    except OSError:
-        raise SpreadsheetError("원본 파일의 백업을 만들 수 없습니다. 저장이 취소되었습니다.") from None
-    backups = sorted(
+def _spreadsheet_backups(directory):
+    return sorted(
         (entry for entry in directory.glob("battletag-*")
          if entry.is_file() and re.fullmatch(r"battletag-\d{8}T\d{12}Z-.+", entry.name)),
         reverse=True,
     )
-    for expired in backups[10:]:
+
+
+def _backup_spreadsheet(path, directory, stamp):
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        _check_source(path, stamp)
+        with tempfile.NamedTemporaryFile(dir=directory, suffix=".tmp", delete=False) as file:
+            temporary = Path(file.name)
+        try:
+            try:
+                shutil.copy2(path, temporary)
+            except OSError as exc:
+                if exc.filename == str(path) and _file_is_locked(exc):
+                    raise SpreadsheetError(FILE_LOCKED_MESSAGE) from None
+                raise
+            _check_source(path, stamp)
+            timestamp = datetime.now(timezone.utc)
+            backups = _spreadsheet_backups(directory)
+            if backups:
+                previous_stamp = backups[0].name.split("-", 2)[1]
+                with suppress(ValueError, OverflowError):
+                    latest = datetime.strptime(previous_stamp, "%Y%m%dT%H%M%S%fZ").replace(tzinfo=timezone.utc)
+                    timestamp = max(timestamp, latest + timedelta(microseconds=1))
+            while True:
+                backup = directory / f"battletag-{timestamp:%Y%m%dT%H%M%S%fZ}-{path.name}"
+                try:
+                    # Publish a complete backup without replacing one with the same timestamp.
+                    os.link(temporary, backup)
+                    break
+                except FileExistsError:
+                    timestamp += timedelta(microseconds=1)
+        finally:
+            temporary.unlink(missing_ok=True)
+    except OSError:
+        raise SpreadsheetError("원본 파일의 백업을 만들 수 없습니다. 저장이 취소되었습니다.") from None
+    for expired in _spreadsheet_backups(directory)[10:]:
         with suppress(OSError):
             expired.unlink()
     return backup
 
 
 def _save_replacement(path, stamp, save):
-    with tempfile.NamedTemporaryFile(dir=path.parent, suffix=path.suffix, delete=False) as file:
+    with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as file:
         temporary = Path(file.name)
     try:
         save(temporary)
@@ -530,6 +555,136 @@ def _encrypted_workbook(path, password):
         raise SpreadsheetError("엑셀 파일을 읽을 수 없습니다. 파일 경로와 형식을 확인해 주세요.") from None
 
 
+@contextmanager
+def _writable_ooxml_sheet(path, sheet_name):
+    with warnings.catch_warnings(record=True) as workbook_warnings:
+        warnings.simplefilter("always", UserWarning)
+        workbook = load_workbook(path, keep_vba=path.suffix.casefold() == ".xlsm", rich_text=True)
+    try:
+        if any("will be removed" in str(item.message) or "will be lost" in str(item.message)
+               for item in workbook_warnings):
+            raise SpreadsheetError("엑셀 파일에 보존할 수 없는 기능이 있어 저장이 취소되었습니다.")
+        yield workbook, workbook[_select_sheet(workbook.sheetnames, sheet_name)]
+    finally:
+        workbook.close()
+
+
+def _last_populated_row(rows):
+    return next((index for index in range(len(rows) - 1, -1, -1)
+                 if any(cell is not None and cell != "" for cell in rows[index])), -1)
+
+
+def _account_upsert_plan(rows, mapping, account, password, formulas=()):
+    email = account.email.strip().casefold()
+    first_data_row = int(mapping.has_header)
+    index = next((i for i in range(first_data_row, len(rows))
+                  if str(cell_text(rows[i], mapping.email_col) or "").strip().casefold() == email), None)
+    append = index is None
+    if append:
+        index = max(first_data_row, _last_populated_row(rows) + 1, _last_populated_row(formulas) + 1)
+
+    tags = ", ".join(account.tags)
+    if mapping.battletag_col < 0 and not tags:
+        tags = account.battletag
+    values = [
+        (mapping.email_col, account.email),
+        (mapping.password_col, password),
+        (mapping.nickname_col, account.nickname),
+    ]
+    if account.battletag:
+        values.append((mapping.battletag_col, account.battletag))
+    if append or tags:
+        values.append((mapping.tags_col, tags))
+    if account.memo:
+        values.append((mapping.memo_col, account.memo))
+    return index, [(column, value) for column, value in values if column >= 0]
+
+
+def _set_com_text(cell, value):
+    original_format = getattr(cell, "NumberFormat", None)
+    if original_format is not None:
+        cell.NumberFormat = "@"
+    try:
+        cell.Value = "'" + value if original_format is None and value.startswith(("=", "+", "-", "@")) else value
+        if value and cell.Value != value:
+            # Some versions treat a leading apostrophe as a text marker.
+            cell.Value = "'" + value
+            if cell.Value != value:
+                raise SpreadsheetError("연결된 파일에 입력한 텍스트를 그대로 저장할 수 없습니다.")
+    finally:
+        if original_format is not None:
+            cell.NumberFormat = original_format
+
+
+def upsert_account_to_spreadsheet(
+    path: str | Path, account: Account, password: str, mapping: ColumnMapping, sheet_name: str = "",
+    doc_password: str = "", com_factory=None,
+) -> WriteBackResult:
+    """Update the matching account row or append a row after backing up the source."""
+    mapping.validate()
+    columns = [column for column in (
+        mapping.email_col, mapping.password_col, mapping.nickname_col, mapping.battletag_col,
+        mapping.tags_col, mapping.memo_col,
+    ) if column >= 0]
+    if len(set(columns)) != len(columns):
+        raise SpreadsheetError("계정 정보 열이 겹칩니다. 연결 설정에서 서로 다른 열을 선택해 주세요.")
+    try:
+        path = Path(path).expanduser().resolve()
+        if not path.is_file():
+            raise SpreadsheetError("연결할 파일을 찾을 수 없습니다. 파일 경로를 확인해 주세요.")
+        extension = path.suffix.casefold()
+        if extension != ".csv" and extension not in WORKBOOK_EXTENSIONS:
+            raise SpreadsheetError("지원하지 않는 스프레드시트 형식입니다.")
+
+        stamp = _source_stamp(path)
+        backup_dir = default_data_dir() / "spreadsheet_backups"
+        if extension == ".csv":
+            rows, encoding, newline, trailing = _csv_rows(path, writable=True)
+            index, values = _account_upsert_plan(rows, mapping, account, password)
+            rows.extend([] for _ in range(index + 1 - len(rows)))
+            row = rows[index]
+            row.extend([""] * (max(column for column, _ in values) + 1 - len(row)))
+            for column, value in values:
+                row[column] = value
+            backup = _backup_spreadsheet(path, backup_dir, stamp)
+            _save_replacement(path, stamp, lambda target: _write_csv_rows(target, rows, encoding, newline, trailing))
+        elif extension in OOXML_EXTENSIONS and not _encrypted_workbook(path, doc_password):
+            with _writable_ooxml_sheet(path, sheet_name) as (workbook, sheet):
+                rows = list(sheet.iter_rows(values_only=True))
+                index, values = _account_upsert_plan(rows, mapping, account, password)
+                backup = _backup_spreadsheet(path, backup_dir, stamp)
+                for column, value in values:
+                    cell = sheet.cell(index + 1, column + 1)
+                    cell.value = value
+                    cell.data_type = "s"
+                    if cell.value != value:
+                        raise SpreadsheetError("연결된 파일에 입력한 텍스트를 그대로 저장할 수 없습니다.")
+                _save_replacement(path, stamp, workbook.save)
+        else:
+            with _com_sheet(path, doc_password, sheet_name, com_factory, writable=True) as (workbook, sheet, _, _):
+                used = sheet.UsedRange
+                rows = normalize_rows(used.Value, trim=False)
+                formulas = []
+                with suppress(Exception):
+                    formulas = normalize_rows(used.Formula, trim=False)
+                first_row, first_col = used.Row, used.Column
+                index, values = _account_upsert_plan(rows, mapping, account, password, formulas)
+                backup = _backup_spreadsheet(path, backup_dir, stamp)
+                for column, value in values:
+                    _set_com_text(sheet.Cells(first_row + index, first_col + column), value)
+                _check_source(path, stamp)
+                workbook.Save()
+        return WriteBackResult(1, mapping.email_col, backup)
+    except SpreadsheetError:
+        raise
+    except UnicodeEncodeError:
+        raise SpreadsheetError("원본 CSV 인코딩으로 저장할 수 없는 계정 정보가 있습니다.") from None
+    except Exception as exc:
+        if _file_is_locked(exc):
+            raise SpreadsheetError(FILE_LOCKED_MESSAGE) from None
+        raise SpreadsheetError("계정을 연결된 파일에 저장하지 못했습니다. 원본 파일을 확인해 주세요.") from None
+
+
 def write_battletags_to_spreadsheet(
     path: str | Path, store: AccountStore, mapping: ColumnMapping, sheet_name: str = "",
     password: str = "", com_factory=None, *, account_ids: set[str] | None = None,
@@ -551,7 +706,7 @@ def write_battletags_to_spreadsheet(
         stamp = _source_stamp(path)
         backup_dir = store.root / "spreadsheet_backups"
         if extension == ".csv":
-            rows, encoding, newline, trailing = _csv_rows(path)
+            rows, encoding, newline, trailing = _csv_rows(path, writable=True)
             column, updates = _writeback_plan(rows, mapping, tags)
             backup = _backup_spreadsheet(path, backup_dir, stamp)
             if updates:
@@ -561,14 +716,7 @@ def write_battletags_to_spreadsheet(
                     row[column] = tag
                 _save_replacement(path, stamp, lambda target: _write_csv_rows(target, rows, encoding, newline, trailing))
         elif extension in OOXML_EXTENSIONS and not _encrypted_workbook(path, password):
-            with warnings.catch_warnings(record=True) as workbook_warnings:
-                warnings.simplefilter("always", UserWarning)
-                workbook = load_workbook(path, keep_vba=extension == ".xlsm")
-            try:
-                if any("will be removed" in str(item.message) or "will be lost" in str(item.message)
-                       for item in workbook_warnings):
-                    raise SpreadsheetError("엑셀 파일에 보존할 수 없는 기능이 있어 저장이 취소되었습니다.")
-                sheet = workbook[_select_sheet(workbook.sheetnames, sheet_name)]
+            with _writable_ooxml_sheet(path, sheet_name) as (workbook, sheet):
                 rows = normalize_rows(list(sheet.iter_rows(values_only=True)))
                 column, updates = _writeback_plan(rows, mapping, tags, sheet.max_column)
                 backup = _backup_spreadsheet(path, backup_dir, stamp)
@@ -576,8 +724,6 @@ def write_battletags_to_spreadsheet(
                     for index, tag in updates:
                         sheet.cell(index + 1, column + 1, tag)
                     _save_replacement(path, stamp, workbook.save)
-            finally:
-                workbook.close()
         else:
             with _com_sheet(path, password, sheet_name, com_factory, writable=True) as (workbook, sheet, _, _):
                 used = sheet.UsedRange

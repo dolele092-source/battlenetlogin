@@ -1,7 +1,7 @@
 import json
 import os
-from threading import Lock
-from dataclasses import asdict, fields
+from threading import RLock
+from dataclasses import asdict, fields, replace
 from pathlib import Path
 from datetime import datetime, timezone
 
@@ -19,7 +19,7 @@ class AccountStore:
         self.root.mkdir(parents=True, exist_ok=True)
         self.accounts_path = self.root / "accounts.json"
         self.settings_path = self.root / "settings.json"
-        self._io_lock = Lock()
+        self._io_lock = RLock()
 
     def _read(self, path, fallback):
         with self._io_lock:
@@ -38,11 +38,24 @@ class AccountStore:
         return next((a for a in self.list_accounts() if a.id == account_id), None)
 
     def add_account(self, account):
-        items = self.list_accounts()
-        if any(a.email.casefold() == account.email.casefold() for a in items):
-            raise ValueError("이미 등록된 이메일입니다")
-        items.append(account)
-        self._write(self.accounts_path, [a.to_dict() for a in items])
+        with self._io_lock:
+            items = self.list_accounts()
+            email = account.email.casefold()
+            matches = [(index, existing) for index, existing in enumerate(items)
+                       if existing.email.casefold() == email]
+            if matches:
+                if not account.encrypted_password or any(existing.encrypted_password for _, existing in matches):
+                    raise ValueError("이미 등록된 이메일입니다")
+                index, existing = matches[0]
+                account = replace(
+                    existing, email=account.email, nickname=account.nickname, battletag=account.battletag,
+                    encrypted_password=account.encrypted_password, tags=account.tags, memo=account.memo,
+                    favorite=account.favorite, excluded=account.excluded,
+                )
+                items[index] = account
+            else:
+                items.append(account)
+            self.save_all(items)
         return account
 
     def update_account(self, account):

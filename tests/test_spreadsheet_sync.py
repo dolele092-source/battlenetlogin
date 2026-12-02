@@ -1,6 +1,9 @@
+import csv
 import threading
 import time
 from dataclasses import replace
+from datetime import datetime, timezone
+from stat import S_IREAD, S_IWRITE
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
@@ -13,7 +16,8 @@ from bnet_switcher.core.models import Account
 from bnet_switcher.core.spreadsheet_sync import (
     FILE_LOCKED_MESSAGE, MISSING_BATTLETAG_COLUMN_MESSAGE, ColumnMapping, SpreadsheetError, SpreadsheetOpenError,
     SyncResult, detect_columns,
-    load_spreadsheet, normalize_rows, sync_accounts_from_rows, write_battletags_to_spreadsheet,
+    load_spreadsheet, normalize_rows, sync_accounts_from_rows, upsert_account_to_spreadsheet,
+    write_battletags_to_spreadsheet,
 )
 from bnet_switcher.core.store import AccountStore
 
@@ -334,6 +338,265 @@ def battletag_store(tmp_path):
     return store
 
 
+@pytest.fixture
+def account_backup_dir(tmp_path, monkeypatch):
+    monkeypatch.delenv("BNET_SWITCHER_DATA_DIR", raising=False)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    return tmp_path / "local" / "BattleNetSwitcher" / "spreadsheet_backups"
+
+
+@pytest.mark.parametrize(("encoding", "unmapped"), [
+    ("utf-8-sig", "유지"), ("cp949", "뷁"), ("euc-kr", "유지"),
+])
+def test_upsert_csv_appends_and_updates_in_source_encoding(tmp_path, account_backup_dir, encoding, unmapped):
+    path = tmp_path / "accounts.csv"
+    initial = (
+        "참조,email,password,별명,태그,메모\r\n"
+        f"{unmapped},other@example.com,keep,Other,Old#1234,기존\r\n"
+        ",,,,,\r\n"
+    ).encode(encoding)
+    path.write_bytes(initial)
+    mapping = ColumnMapping(True, 1, 2, nickname_col=3, tags_col=4, memo_col=5)
+    account = Account.create("신규", "new@example.com", battletag="태그#1234", memo="메모, 하나\n둘")
+    result = upsert_account_to_spreadsheet(path, account, " 001,exact ", mapping)
+    assert (result.updated_rows, result.target_col) == (1, mapping.email_col)
+    assert result.backup_path.parent == account_backup_dir
+    assert result.backup_path.read_bytes() == initial
+    first_backup = result.backup_path
+    appended = path.read_bytes()
+    assert appended == (
+        initial.decode(encoding).removesuffix(",,,,,\r\n")
+        + ',new@example.com," 001,exact ",신규,태그#1234,"메모, 하나\n둘"\r\n'
+    ).encode(encoding)
+
+    updated = replace(account, nickname="변경", email="NEW@example.com", battletag="", memo="")
+    result = upsert_account_to_spreadsheet(path, updated, "000099", mapping)
+    assert result.backup_path != first_backup
+    assert result.backup_path.read_bytes() == appended
+    with path.open(encoding=encoding, newline="") as file:
+        assert list(csv.reader(file)) == [
+            ["참조", "email", "password", "별명", "태그", "메모"],
+            [unmapped, "other@example.com", "keep", "Other", "Old#1234", "기존"],
+            ["", "NEW@example.com", "000099", "변경", "태그#1234", "메모, 하나\n둘"],
+        ]
+
+
+def test_upsert_csv_reports_locked_file_and_cleans_temporary_file(
+    tmp_path, account_backup_dir, monkeypatch,
+):
+    from bnet_switcher.core import spreadsheet_sync
+
+    path = tmp_path / "accounts.csv"
+    initial = b"email,password\n"
+    path.write_bytes(initial)
+    replace_file = spreadsheet_sync.os.replace
+
+    def locked(source, destination):
+        if destination == path:
+            assert source.suffix == ".tmp"
+            raise PermissionError("sharing violation")
+        return replace_file(source, destination)
+
+    monkeypatch.setattr(spreadsheet_sync.os, "replace", locked)
+    with pytest.raises(SpreadsheetError) as error:
+        upsert_account_to_spreadsheet(path, Account.create("New", "new@example.com"), "password", ColumnMapping(True, 0, 1))
+    assert str(error.value) == FILE_LOCKED_MESSAGE
+    assert path.read_bytes() == initial
+    backup, = account_backup_dir.glob("*.csv")
+    assert backup.read_bytes() == initial
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_upsert_headerless_csv_keeps_first_row_eligible_and_preserves_missing_final_newline(
+    tmp_path, account_backup_dir,
+):
+    path = tmp_path / "accounts.csv"
+    path.write_bytes(b"new@example.com,old,keep")
+    account = Account.create("New", "NEW@example.com")
+    mapping = ColumnMapping(False, 0, 1)
+
+    upsert_account_to_spreadsheet(path, account, "00001", mapping)
+    assert path.read_bytes() == b"NEW@example.com,00001,keep"
+
+    upsert_account_to_spreadsheet(path, replace(account, email="other@example.com"), "00002", mapping)
+    assert path.read_bytes() == b"NEW@example.com,00001,keep\nother@example.com,00002"
+
+
+def test_upsert_reports_read_only_source_without_leaving_temporary_files(tmp_path, account_backup_dir):
+    path = tmp_path / "accounts.csv"
+    initial = b"email,password\n"
+    path.write_bytes(initial)
+    path.chmod(S_IREAD)
+    try:
+        with pytest.raises(SpreadsheetError) as error:
+            upsert_account_to_spreadsheet(
+                path, Account.create("New", "new@example.com"), "password", ColumnMapping(True, 0, 1),
+            )
+        assert str(error.value) == FILE_LOCKED_MESSAGE
+        assert path.read_bytes() == initial
+        assert not account_backup_dir.exists()
+        assert not list(tmp_path.glob("*.tmp"))
+    finally:
+        path.chmod(S_IREAD | S_IWRITE)
+
+
+def test_upsert_xlsx_preserves_other_cells_and_sheets_and_saves_literal_password(tmp_path, account_backup_dir):
+    path = tmp_path / "accounts.xlsx"
+    workbook = Workbook()
+    workbook.active["A1"] = "keep"
+    sheet = workbook.create_sheet("계정")
+    sheet.append(["email", "password", "별명", "배틀태그", "태그", "메모", "참조"])
+    sheet.append(["other@example.com", "keep", "Other", "Other#1234", "game", "old", 42])
+    sheet["G4"] = '=""'
+    sheet["B5"].number_format = "0.00"
+    sheet["B5"].font = Font(bold=True)
+    sheet["G7"].font = Font(italic=True)
+    workbook.save(path)
+    workbook.close()
+    initial = path.read_bytes()
+    mapping = ColumnMapping(True, 0, 1, nickname_col=2, battletag_col=3, tags_col=4, memo_col=5)
+    account = Account.create("새 계정", "new@example.com", battletag="신규#1234", tags=["wow", "ow"], memo="메모")
+
+    appended = upsert_account_to_spreadsheet(path, account, "=1+1", mapping, "계정")
+    assert appended.backup_path.parent == account_backup_dir
+    assert appended.backup_path.read_bytes() == initial
+    workbook = load_workbook(path)
+    try:
+        sheet = workbook["계정"]
+        assert [cell.value for cell in sheet[5]] == [
+            account.email, "=1+1", account.nickname, account.battletag, "wow, ow", "메모", None,
+        ]
+        assert sheet["B5"].data_type == "s"
+    finally:
+        workbook.close()
+
+    snapshot = path.read_bytes()
+    account = replace(account, nickname="변경", email="NEW@example.com", tags=["new"], memo="변경됨")
+    updated = upsert_account_to_spreadsheet(path, account, "#N/A", mapping, "계정")
+    assert updated.backup_path.read_bytes() == snapshot
+    workbook = load_workbook(path)
+    try:
+        assert workbook.sheetnames == ["Sheet", "계정"]
+        assert workbook["Sheet"]["A1"].value == "keep"
+        sheet = workbook["계정"]
+        assert [cell.value for cell in sheet[2]] == [
+            "other@example.com", "keep", "Other", "Other#1234", "game", "old", 42,
+        ]
+        assert [cell.value for cell in sheet[5]] == [
+            account.email, "#N/A", account.nickname, account.battletag, "new", "변경됨", None,
+        ]
+        assert sheet["B5"].data_type == "s"
+        assert sheet["B5"].font.bold and sheet["B5"].number_format == "0.00"
+        assert sheet["G4"].value == '=""' and sheet["G7"].font.italic
+        assert all(sheet.cell(row, 1).value is None for row in (3, 4, 6, 7))
+    finally:
+        workbook.close()
+
+
+@pytest.mark.parametrize("failure", [None, "open-locked", "read-only", "save-locked"])
+def test_upsert_cell_writes_offset_rows_through_hancell(
+    tmp_path, account_backup_dir, com_fixture, failure,
+):
+    path = tmp_path / "accounts.cell"
+    initial = b"mocked hancell document"
+    path.write_bytes(initial)
+    calls, app = com_fixture
+    workbook = calls.open.return_value
+    workbook.ReadOnly = failure == "read-only"
+    workbook.Save = calls.save
+    sheet = workbook.Worksheets(2)
+    sheet.UsedRange = SimpleNamespace(Row=3, Column=2, Value=(
+        ("email", "password", "태그", "메모"),
+        ("other@example.com", "keep", "Other#1234", "old"),
+        (None, None, None, None),
+    ))
+    sheet.UsedRange.Formula = (*sheet.UsedRange.Value[:-1], (None, None, None, '=""'))
+    cells = {}
+
+    def cell(row, column):
+        return cells.setdefault((row, column), SimpleNamespace(Value=None, NumberFormat="General"))
+
+    sheet.Cells = Mock(side_effect=cell)
+    mapping = ColumnMapping(True, 0, 1, tags_col=2, memo_col=3)
+    account = Account.create("신규", "new@example.com", battletag="신규#1234", memo="keep")
+
+    def save():
+        assert any(backup.read_bytes() == initial for backup in account_backup_dir.glob("*.cell"))
+        if failure == "save-locked":
+            raise PermissionError("sharing violation")
+
+    calls.save.side_effect = save
+    if failure == "open-locked":
+        calls.open.side_effect = PermissionError("sharing violation")
+    if failure:
+        with pytest.raises(SpreadsheetError) as error:
+            upsert_account_to_spreadsheet(path, account, "00123", mapping, "계정", "document password", calls.factory)
+        assert str(error.value) == FILE_LOCKED_MESSAGE
+        assert bool(cells) == (failure == "save-locked")
+        assert bool(list(account_backup_dir.glob("*.cell"))) == (failure == "save-locked")
+    else:
+        result = upsert_account_to_spreadsheet(path, account, "00123", mapping, "계정", "document password", calls.factory)
+        assert result.backup_path.parent == account_backup_dir
+        assert result.backup_path.read_bytes() == initial
+        assert {key: item.Value for key, item in cells.items()} == {
+            (6, 2): "new@example.com", (6, 3): "00123", (6, 4): "신규#1234", (6, 5): "keep",
+        }
+
+        sheet.UsedRange.Value += (tuple(cells[6, column].Value for column in range(2, 6)),)
+        updated = replace(account, email="NEW@example.com", tags=["wow", "ow"], memo="")
+        result = upsert_account_to_spreadsheet(path, updated, " =literal ", mapping, "계정", "document password", calls.factory)
+        assert result.updated_rows == 1
+        assert {key: item.Value for key, item in cells.items()} == {
+            (6, 2): "NEW@example.com", (6, 3): " =literal ", (6, 4): "wow, ow", (6, 5): "keep",
+        }
+        assert all(item.NumberFormat == "General" for item in cells.values())
+
+    assert path.read_bytes() == initial
+    assert app.Visible is False and app.DisplayAlerts is False and app.AutomationSecurity == 3
+    assert all(open_call == call(Filename=str(path), ReadOnly=False, Password="document password")
+               for open_call in calls.open.call_args_list)
+    assert calls.factory.call_args == call("HCell.Application")
+    assert calls.save.call_count == {None: 2, "open-locked": 0, "read-only": 0, "save-locked": 1}[failure]
+    if failure == "open-locked":
+        calls.close.assert_not_called()
+    else:
+        assert calls.close.call_args == call(SaveChanges=False)
+    assert calls.quit.call_count == calls.uninitialize.call_count == calls.factory.call_count
+
+
+def test_upsert_encrypted_xlsx_retries_with_document_password_and_uses_excel_fallback(
+    encrypted_xlsx_path, account_backup_dir, com_fixture,
+):
+    path = encrypted_xlsx_path
+    initial = path.read_bytes()
+    calls, app = com_fixture
+    calls.factory.side_effect = [RuntimeError("Hancell unavailable"), app]
+    workbook = calls.open.return_value
+    workbook.ReadOnly = False
+    workbook.Save = calls.save
+    sheet = workbook.Worksheets(2)
+    sheet.UsedRange = SimpleNamespace(Row=1, Column=1, Value=(("email", "password"),))
+    sheet.Cells = Mock(side_effect=lambda *_: SimpleNamespace(Value=None, NumberFormat="General"))
+    account = Account.create("New", "new@example.com")
+    mapping = ColumnMapping(True, 0, 1)
+
+    with pytest.raises(SpreadsheetOpenError):
+        upsert_account_to_spreadsheet(path, account, "account pass", mapping, com_factory=calls.factory)
+    calls.factory.assert_not_called()
+    assert not account_backup_dir.exists()
+
+    result = upsert_account_to_spreadsheet(
+        path, account, "account pass", mapping, "계정", "문서 암호", calls.factory,
+    )
+    assert result.backup_path.read_bytes() == initial == path.read_bytes()
+    assert calls.factory.call_args_list == [call("HCell.Application"), call("Excel.Application")]
+    calls.open.assert_called_once_with(
+        Filename=str(path), ReadOnly=False, Password="문서 암호", UpdateLinks=0,
+    )
+    assert sheet.Cells.call_args_list == [call(2, 1), call(2, 2)]
+    calls.save.assert_called_once_with()
+
+
 @pytest.mark.parametrize("encoding", ["utf-8-sig", "utf-8", "cp949", "euc-kr"])
 def test_csv_writeback_overwrites_third_tag_column_and_preserves_encoding(tmp_path, battletag_store, encoding):
     path = tmp_path / "linked.csv"
@@ -416,7 +679,12 @@ def test_csv_failed_atomic_replace_preserves_original_and_backup(tmp_path, battl
     assert list(tmp_path.glob("*.csv")) == [path]
 
 
-def test_writeback_keeps_ten_backups_without_removing_other_files(tmp_path, battletag_store):
+def test_writeback_keeps_ten_backups_without_removing_other_files(tmp_path, battletag_store, monkeypatch):
+    from bnet_switcher.core import spreadsheet_sync
+
+    clock = Mock(wraps=datetime)
+    clock.now.return_value = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    monkeypatch.setattr(spreadsheet_sync, "datetime", clock)
     path = tmp_path / "linked.csv"
     path.write_bytes(b"email,password,tag\nplayer@example.com,demo,Old#1111\n")
     directory = battletag_store.root / "spreadsheet_backups"
@@ -424,9 +692,9 @@ def test_writeback_keeps_ten_backups_without_removing_other_files(tmp_path, batt
     unrelated = directory / "manual-backup.csv"
     unrelated.write_bytes(b"keep")
     results = [write_battletags_to_spreadsheet(path, battletag_store, ColumnMapping(True, 0, 1))
-               for _ in range(11)]
-    assert not results[0].backup_path.exists()
-    assert set(directory.glob("battletag-*.csv")) == {result.backup_path for result in results[1:]}
+               for _ in range(12)]
+    assert all(not result.backup_path.exists() for result in results[:2])
+    assert set(directory.glob("battletag-*.csv")) == {result.backup_path for result in results[2:]}
     assert unrelated.read_bytes() == b"keep"
 
 

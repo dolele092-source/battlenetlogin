@@ -32,6 +32,43 @@ def test_password_stored_encrypted(tmp_path, monkeypatch):
     assert "super-secret" not in store.accounts_path.read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize("missing_password", [None, ""])
+def test_add_reactivates_hidden_account_and_preserves_its_history(tmp_path, missing_password):
+    store = AccountStore(tmp_path)
+    hidden = store.add_account(Account.create(
+        "Old", "player@example.com", encrypted_password=missing_password,
+        tags=["old"], memo="old", battletag="Old#1234",
+        has_session=True, session_updated_at="2026-01-01", last_login_at="2026-01-02",
+    ))
+    new = Account.create(
+        "Player", "PLAYER@example.com", encrypted_password=store.encrypt_password(" new pass "),
+        battletag="Player#1234", tags=["wow"], memo="new", favorite=True, excluded=True,
+    )
+    saved = store.add_account(new)
+    assert saved.id == hidden.id
+    assert saved.has_session
+    assert saved.session_updated_at == hidden.session_updated_at
+    assert saved.last_login_at == hidden.last_login_at
+    assert (saved.email, saved.nickname, saved.battletag) == (new.email, new.nickname, new.battletag)
+    assert (saved.tags, saved.memo, saved.favorite, saved.excluded) == (["wow"], "new", True, True)
+    assert store.get_password(saved) == " new pass "
+    assert AccountStore(tmp_path).list_accounts() == [saved]
+    with pytest.raises(ValueError, match="이미 등록된 이메일입니다"):
+        store.add_account(new)
+
+
+def test_add_rejects_visible_duplicate_even_if_legacy_hidden_row_comes_first(tmp_path):
+    store = AccountStore(tmp_path)
+    hidden = Account.create("Hidden", "player@example.com")
+    visible = Account.create("Visible", "PLAYER@example.com", encrypted_password="encrypted")
+    store.save_all([hidden, visible])
+
+    with pytest.raises(ValueError, match="이미 등록된 이메일입니다"):
+        store.add_account(Account.create("New", "Player@example.com", encrypted_password="encrypted"))
+
+    assert store.list_accounts() == [hidden, visible]
+
+
 def test_battletag_defaults_empty_for_old_accounts_and_updates_existing_account(tmp_path):
     store = AccountStore(tmp_path)
     store.accounts_path.write_text(json.dumps([

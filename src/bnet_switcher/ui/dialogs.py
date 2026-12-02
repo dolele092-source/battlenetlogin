@@ -16,7 +16,7 @@ from bnet_switcher.core.spreadsheet_sync import (
 
 
 class AccountDialog(QDialog):
-    def __init__(self, account=None, parent=None):
+    def __init__(self, account=None, parent=None, *, has_linked_spreadsheet=False):
         super().__init__(parent)
         self.account = account
         self.setWindowTitle("계정 수정" if account else "계정 추가")
@@ -51,6 +51,11 @@ class AccountDialog(QDialog):
         form.addRow("메모", self.memo)
         form.addRow("", self.favorite)
         form.addRow("", self.excluded)
+        self.write_to_spreadsheet = None
+        if account is None and has_linked_spreadsheet:
+            self.write_to_spreadsheet = QCheckBox("연결된 파일(.cell/엑셀)에도 함께 추가")
+            self.write_to_spreadsheet.setChecked(True)
+            form.addRow("", self.write_to_spreadsheet)
         layout.addLayout(form)
         buttons = QHBoxLayout()
         save = QPushButton("저장")

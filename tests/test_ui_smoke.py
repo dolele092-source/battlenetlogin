@@ -3,15 +3,23 @@ from datetime import datetime
 from time import monotonic
 from unittest.mock import Mock
 
+import pytest
+
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QSignalSpy, QTest
-from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton
+from PySide6.QtWidgets import QApplication, QInputDialog, QLineEdit, QMessageBox, QPushButton
 from bnet_switcher.core.auto_login import BattleTagBatchItem, BattleTagBatchResult, EXCLUDED_ACCOUNT_MESSAGE
+from bnet_switcher.core.crypto import CryptoError
 from bnet_switcher.core.store import AccountStore
 from bnet_switcher.core.models import Account
 from bnet_switcher.core.session_manager import SessionManager
+from bnet_switcher.core.spreadsheet_sync import (
+    FILE_LOCKED_MESSAGE, ColumnMapping, SpreadsheetError, SpreadsheetOpenError, load_spreadsheet,
+    upsert_account_to_spreadsheet,
+)
+from bnet_switcher.ui import main_window as main_window_module
 from bnet_switcher.ui.main_window import MainWindow
 from bnet_switcher.ui.dialogs import AccountDialog, BattleTagExtractDialog, SettingsDialog
 from bnet_switcher.ui.worker import ActionWorker
@@ -194,6 +202,186 @@ def test_account_dialog_requires_new_password_and_supports_exclusion(monkeypatch
     assert edit.password_value() == ("", True)
     assert not edit.password.isEnabled()
     edit.close()
+
+
+def test_account_dialog_shows_checked_spreadsheet_option_for_new_linked_account():
+    app = QApplication.instance() or QApplication([])
+    dialog = AccountDialog(has_linked_spreadsheet=True)
+    checkbox = dialog.write_to_spreadsheet
+    assert checkbox.text() == "연결된 파일(.cell/엑셀)에도 함께 추가"
+    assert checkbox.isChecked() and not checkbox.isHidden()
+    assert AccountDialog().write_to_spreadsheet is None
+    assert AccountDialog(Account.create("Player", "player@example.com"), has_linked_spreadsheet=True).write_to_spreadsheet is None
+    dialog.close()
+
+
+@pytest.fixture
+def add_window(tmp_path):
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(AccountStore(tmp_path / "store"))
+    yield window
+    if window.worker is not None:
+        window.worker.wait(5000)
+        app.processEvents()
+    window.close()
+
+
+def fill_add_dialog(monkeypatch, *, favorite=False, write_to_file=True):
+    def accept(dialog):
+        dialog.nickname.setText("Zulu")
+        dialog.email.setText("PLAYER@example.com")
+        dialog.password.setText(" 001 exact ")
+        dialog.battletag.setText("Player #1234")
+        dialog.tags.setText("wow, ow")
+        dialog.favorite.setChecked(favorite)
+        if dialog.write_to_spreadsheet is not None:
+            assert dialog.write_to_spreadsheet.isChecked()
+            if not write_to_file:
+                dialog.write_to_spreadsheet.setChecked(False)
+        dialog._validate()
+        return dialog.result()
+
+    monkeypatch.setattr(AccountDialog, "exec", accept)
+
+
+@pytest.mark.parametrize(("favorites", "query", "account_favorite", "remaining_query", "remaining_favorites"), [
+    (True, "", False, "", False),
+    (False, "no match", False, "", False),
+    (True, "no match", False, "", False),
+    (True, "PLAYER#1234", True, "PLAYER#1234", True),
+])
+def test_add_selects_sorted_row_and_clears_only_blocking_filters(
+    add_window, monkeypatch, favorites, query, account_favorite, remaining_query, remaining_favorites,
+):
+    window = add_window
+    store = window.store
+    store.add_account(Account.create("Alpha", "alpha@example.com", encrypted_password="encrypted", favorite=True))
+    window.table.sortItems(2, Qt.AscendingOrder)
+    if favorites:
+        window.fav_button.click()
+    window.search.setText(query)
+    scroll = Mock(wraps=window.table.scrollToItem)
+    monkeypatch.setattr(window.table, "scrollToItem", scroll)
+    fill_add_dialog(monkeypatch, favorite=account_favorite)
+
+    add = next(button for button in window.findChildren(QPushButton) if button.text() == "+ 계정 추가")
+    add.click()
+
+    assert window.search.text() == remaining_query
+    assert window.favorite_only == window.fav_button.isChecked() == remaining_favorites
+    assert window.selected_account().email == "PLAYER@example.com"
+    assert window.table.currentRow() == (0 if remaining_query else 1)
+    scroll.assert_called_once_with(window.table.currentItem())
+    assert window.message.text() == "'Zulu' 계정을 추가했습니다."
+
+
+def test_add_existing_hidden_account_shows_it_and_warns_on_visible_duplicate(add_window, monkeypatch):
+    window = add_window
+    store = window.store
+    hidden = store.add_account(Account.create("Hidden", "player@example.com", has_session=True))
+    window.refresh()
+    assert window.table.rowCount() == 0
+    warning = Mock()
+    monkeypatch.setattr(QMessageBox, "warning", warning)
+    fill_add_dialog(monkeypatch)
+
+    window.add_account()
+
+    selected = window.selected_account()
+    assert window.table.rowCount() == 1
+    assert selected.id == hidden.id and selected.has_session
+    assert selected.nickname == "Zulu" and selected.battletag == "Player#1234"
+    assert store.get_password(selected) == " 001 exact "
+    warning.assert_not_called()
+
+    window.add_account()
+
+    warning.assert_called_once_with(window, "계정 추가", "이미 등록된 이메일입니다")
+    assert store.list_accounts() == [selected]
+
+
+@pytest.mark.parametrize(("method", "error", "message"), [
+    ("add_account", OSError("write error"), "계정 데이터를 읽거나 저장할 수 없습니다."),
+    ("encrypt_password", CryptoError("DPAPI error"), "비밀번호를 암호화할 수 없습니다."),
+])
+def test_add_reports_encryption_and_storage_errors(add_window, monkeypatch, method, error, message):
+    warning = Mock()
+    monkeypatch.setattr(QMessageBox, "warning", warning)
+    monkeypatch.setattr(add_window.store, method, Mock(side_effect=error))
+    fill_add_dialog(monkeypatch)
+
+    add_window.add_account()
+
+    warning.assert_called_once_with(add_window, "계정 추가", message)
+    assert add_window.table.rowCount() == 0
+
+
+@pytest.mark.parametrize("mode", ["csv", "opt-out", "locked", "password"])
+def test_add_saves_and_selects_before_background_spreadsheet_write(
+    add_window, tmp_path, monkeypatch, mode,
+):
+    window = add_window
+    store = window.store
+    monkeypatch.setenv("BNET_SWITCHER_DATA_DIR", str(store.root))
+    path = tmp_path / ("accounts.cell" if mode in ("locked", "password") else "accounts.csv")
+    source = b"email,password,nickname\n"
+    path.write_bytes(source)
+    settings = store.load_settings()
+    settings.spreadsheet_path = str(path)
+    settings.spreadsheet_sheet = "CSV" if path.suffix == ".csv" else "계정"
+    settings.spreadsheet_col_email = 0
+    settings.spreadsheet_col_password = 1
+    settings.spreadsheet_col_nickname = 2
+    store.save_settings(settings)
+    fill_add_dialog(monkeypatch, write_to_file=(mode != "opt-out"))
+
+    warning = Mock()
+    prompt = Mock(return_value=("doc pass", True))
+    monkeypatch.setattr(QMessageBox, "warning", warning)
+    monkeypatch.setattr(QInputDialog, "getText", prompt)
+    upsert = Mock(wraps=upsert_account_to_spreadsheet)
+    if mode == "locked":
+        upsert.side_effect = SpreadsheetError(FILE_LOCKED_MESSAGE)
+    elif mode == "password":
+        upsert.side_effect = [SpreadsheetOpenError("문서 암호를 입력해 주세요."), None]
+    monkeypatch.setattr(main_window_module, "upsert_account_to_spreadsheet", upsert)
+    run_worker = window._run
+
+    def start_worker(*args, **kwargs):
+        saved = window.selected_account()
+        assert saved.nickname == "Zulu" and store.get_account(saved.id) == saved
+        assert window.message.text() == "'Zulu' 계정을 추가했습니다." or prompt.called
+        assert kwargs["spreadsheet"]
+        run_worker(*args, **kwargs)
+
+    monkeypatch.setattr(window, "_run", start_worker)
+    window.add_account()
+    wait_for(lambda: window.worker is None)
+
+    account = window.selected_account()
+    assert account is not None and store.get_password(account) == " 001 exact "
+    mapping = ColumnMapping(True, 0, 1, nickname_col=2)
+    if mode == "opt-out":
+        upsert.assert_not_called()
+        assert path.read_bytes() == source
+        assert window.message.text() == "'Zulu' 계정을 추가했습니다."
+    elif mode == "locked":
+        upsert.assert_called_once_with(str(path), account, " 001 exact ", mapping, "계정", "")
+        warning.assert_called_once_with(window, "연결된 파일", f"계정은 앱에 저장되었습니다.\n{FILE_LOCKED_MESSAGE}")
+        assert path.read_bytes() == source
+    elif mode == "password":
+        assert upsert.call_count == 2
+        assert upsert.call_args.args == (str(path), account, " 001 exact ", mapping, "계정", "doc pass")
+        assert prompt.call_args.args[-1] == QLineEdit.Password
+    else:
+        upsert.assert_called_once_with(str(path), account, " 001 exact ", mapping, "CSV", "")
+        assert load_spreadsheet(path).rows == [
+            ["email", "password", "nickname"], ["PLAYER@example.com", " 001 exact ", "Zulu"],
+        ]
+    if mode != "locked":
+        warning.assert_not_called()
+    if mode in ("csv", "password"):
+        assert window.message.text() == "계정 추가 및 파일 반영 완료"
 
 
 def test_battletag_dialog_uses_passwords_exclusions_and_live_mode_counts(tmp_path, monkeypatch):

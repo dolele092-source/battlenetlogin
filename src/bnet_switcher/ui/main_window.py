@@ -1,15 +1,16 @@
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QSignalBlocker, Qt, QTimer
 from PySide6.QtWidgets import (QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
     QPushButton, QTableWidget, QTableWidgetItem, QAbstractItemView, QProgressBar, QMessageBox,
     QApplication, QInputDialog, QToolTip)
 from bnet_switcher.core.auto_login import AutoLoginService, EXCLUDED_ACCOUNT_MESSAGE
+from bnet_switcher.core.crypto import CryptoError
 from bnet_switcher.core.process_manager import close_battlenet
 from bnet_switcher.core.spreadsheet_sync import (
-    OOXML_EXTENSIONS, WORKBOOK_EXTENSIONS, ColumnMapping, SpreadsheetOpenError, load_spreadsheet,
-    sync_accounts_from_rows, write_battletags_to_spreadsheet,
+    OOXML_EXTENSIONS, WORKBOOK_EXTENSIONS, ColumnMapping, SpreadsheetError, SpreadsheetOpenError,
+    load_spreadsheet, sync_accounts_from_rows, upsert_account_to_spreadsheet, write_battletags_to_spreadsheet,
 )
 from bnet_switcher.ui.theme import STYLE
 from bnet_switcher.ui.dialogs import AccountDialog, BattleTagExtractDialog, SettingsDialog, SpreadsheetDialog
@@ -93,12 +94,18 @@ class MainWindow(QMainWindow):
         layout.addLayout(status)
         self.setCentralWidget(root); self.refresh()
 
+    @staticmethod
+    def _matches_search(account, query):
+        return query in " ".join([account.nickname, account.battletag, account.email, *account.tags]).casefold()
+
     def filter_accounts(self, query="", favorites=False):
-        q=query.casefold()
+        query = query.casefold()
         return [a for a in self.accounts if a.encrypted_password and (not favorites or a.favorite)
-                and q in " ".join([a.nickname, a.battletag, a.email, *a.tags]).casefold()]
+                and self._matches_search(a, query)]
 
     def refresh(self, *_):
+        current = self.table.currentItem()
+        selected = (current.data(Qt.UserRole), current.column()) if current and current.isSelected() else None
         active_account = None
         if self.store:
             self.accounts = self.store.list_accounts()
@@ -123,6 +130,18 @@ class MainWindow(QMainWindow):
             exclusion.setToolTip("클릭하여 제외 해제" if a.excluded
                                  else "클릭하여 배틀태그 추출 및 자동 로그인에서 제외")
         self.table.setSortingEnabled(True)
+        if selected and not self._select_account_row(*selected):
+            self.table.clearSelection()
+
+    def _select_account_row(self, account_id, column=2, *, scroll=False):
+        for row in range(self.table.rowCount()):
+            item = self.table.item(row, column)
+            if item.data(Qt.UserRole) == account_id:
+                self.table.setCurrentItem(item)
+                if scroll:
+                    self.table.scrollToItem(item)
+                return True
+        return False
 
     def selected_account(self):
         item = self.table.currentItem()
@@ -151,29 +170,57 @@ class MainWindow(QMainWindow):
                 self.message.setText("제외 설정을 저장하지 못했습니다.")
                 return
         self.refresh()
-        for row in range(self.table.rowCount()):
-            cell = self.table.item(row, column)
-            if cell.data(Qt.UserRole) == account.id:
-                self.table.setCurrentItem(cell)
-                break
+        self._select_account_row(account.id, column)
 
     def _account_cell_double_clicked(self, item):
         if item.column() >= 2:
             self.switch()
 
     def add_account(self):
-        dialog = AccountDialog(parent=self)
-        if not dialog.exec():
+        if self.store is None or self.worker is not None:
             return
-        account = dialog.result_account()
-        password, _ = dialog.password_value()
         try:
-            self.store.set_password(account, password)
-            self.store.add_account(account)
+            settings = self.store.load_settings()
+            dialog = AccountDialog(parent=self, has_linked_spreadsheet=bool(settings.spreadsheet_path))
+            try:
+                if not dialog.exec():
+                    return
+                account = dialog.result_account()
+                password, _ = dialog.password_value()
+                checkbox = dialog.write_to_spreadsheet
+                write_to_file = checkbox is not None and checkbox.isChecked()
+            finally:
+                dialog.deleteLater()
+            account.encrypted_password = self.store.encrypt_password(password)
+            account = self.store.add_account(account)
         except ValueError as exc:
             QMessageBox.warning(self, "계정 추가", str(exc))
             return
+        except OSError:
+            QMessageBox.warning(self, "계정 추가", "계정 데이터를 읽거나 저장할 수 없습니다.")
+            return
+        except CryptoError:
+            QMessageBox.warning(self, "계정 추가", "비밀번호를 암호화할 수 없습니다.")
+            return
+
+        if self.favorite_only and not account.favorite:
+            self.favorite_only = False
+            self.fav_button.setChecked(False)
+        if not self._matches_search(account, self.search.text().casefold()):
+            with QSignalBlocker(self.search):
+                self.search.clear()
         self.refresh()
+        self._select_account_row(account.id, scroll=True)
+        self.message.setText(f"'{account.nickname}' 계정을 추가했습니다.")
+
+        if write_to_file:
+            mapping = ColumnMapping.from_settings(settings)
+            if mapping.email_col < 0 or mapping.password_col < 0:
+                QMessageBox.warning(
+                    self, "연결된 파일", "계정은 앱에 저장되었습니다. 연결 설정에서 이메일과 비밀번호 열을 지정해 주세요.",
+                )
+            else:
+                self._write_linked_account(settings, mapping, account, password)
 
     def edit_account(self):
         account = self.selected_account()
@@ -310,19 +357,13 @@ class MainWindow(QMainWindow):
         settings = self.store.load_settings()
         if not settings.spreadsheet_path:
             return
-        extension = Path(settings.spreadsheet_path).suffix.casefold()
         retry_password = False
 
         def refresh_from_file():
             nonlocal retry_password
             try:
-                file_password = password
-                if file_password is None and extension in WORKBOOK_EXTENSIONS:
-                    try:
-                        file_password = self.store.get_spreadsheet_password(settings)
-                    except (RuntimeError, ValueError):
-                        raise SpreadsheetOpenError("저장된 파일 암호를 읽을 수 없습니다.") from None
-                data = load_spreadsheet(settings.spreadsheet_path, file_password or "", settings.spreadsheet_sheet)
+                file_password = self._linked_file_password(settings, password)
+                data = load_spreadsheet(settings.spreadsheet_path, file_password, settings.spreadsheet_sheet)
             except SpreadsheetOpenError as exc:
                 retry_password = True
                 return False, str(exc)
@@ -354,6 +395,50 @@ class MainWindow(QMainWindow):
         else:
             super().closeEvent(event)
 
+    def _write_linked_account(self, settings, mapping, account, password, doc_password=None):
+        retry_password = False
+
+        def write():
+            nonlocal retry_password
+            try:
+                file_password = self._linked_file_password(settings, doc_password)
+                upsert_account_to_spreadsheet(
+                    settings.spreadsheet_path, account, password, mapping, settings.spreadsheet_sheet, file_password,
+                )
+            except SpreadsheetOpenError as exc:
+                retry_password = True
+                return False, str(exc)
+            except SpreadsheetError as exc:
+                return False, str(exc)
+            return True, "계정 추가 및 파일 반영 완료"
+
+        def finish(ok, message):
+            if ok:
+                return
+            if retry_password:
+                supplied, accepted = QInputDialog.getText(
+                    self, "파일 암호", f"{message}\n파일 암호를 입력해 다시 시도하세요.",
+                    QLineEdit.Password,
+                )
+                if accepted:
+                    self._write_linked_account(settings, mapping, account, password, supplied)
+                    return
+                self.message.setText("계정은 앱에 저장되었습니다. 파일 반영이 취소되었습니다.")
+                return
+            QMessageBox.warning(self, "연결된 파일", f"계정은 앱에 저장되었습니다.\n{message}")
+
+        self._run(write, completion=finish, spreadsheet=True)
+
+    def _linked_file_password(self, settings, supplied_password):
+        if supplied_password is not None:
+            return supplied_password
+        if Path(settings.spreadsheet_path).suffix.casefold() in WORKBOOK_EXTENSIONS:
+            try:
+                return self.store.get_spreadsheet_password(settings) or ""
+            except (RuntimeError, ValueError):
+                raise SpreadsheetOpenError("저장된 파일 암호를 읽을 수 없습니다.") from None
+        return ""
+
     def write_linked_battletags(self, *, account_ids=None, password=None, completion=None):
         if self.worker is not None or not self.store:
             return
@@ -365,16 +450,11 @@ class MainWindow(QMainWindow):
         def write():
             nonlocal retry_password
             try:
-                file_password = password
-                if file_password is None and Path(settings.spreadsheet_path).suffix.casefold() in WORKBOOK_EXTENSIONS:
-                    try:
-                        file_password = self.store.get_spreadsheet_password(settings)
-                    except (RuntimeError, ValueError):
-                        raise SpreadsheetOpenError("저장된 파일 암호를 읽을 수 없습니다.") from None
+                file_password = self._linked_file_password(settings, password)
                 mapping = ColumnMapping.from_settings(settings)
                 result = write_battletags_to_spreadsheet(
                     settings.spreadsheet_path, self.store, mapping, settings.spreadsheet_sheet,
-                    file_password or "", account_ids=account_ids,
+                    file_password, account_ids=account_ids,
                 )
             except SpreadsheetOpenError as exc:
                 retry_password = True
