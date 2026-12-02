@@ -2,7 +2,16 @@
 
 여러 Battle.net 계정을 한 곳에서 관리하고 전환하는 Windows용 앱입니다. Battle.net 데스크톱 앱이 설치되어 있어야 합니다.
 
-## 설치 및 실행
+## 바로 다운로드 (Windows 포터블 `.exe`)
+
+Python 설치 없이 아래 실행 파일만 받아서 더블클릭으로 바로 사용할 수 있습니다.
+
+- **[BattleNetLoginSwitcher.exe 최신 버전 다운로드](https://github.com/dolele092-source/battlenetlogin/releases/latest/download/BattleNetLoginSwitcher.exe)**
+- 전체 릴리스 목록: [Releases](https://github.com/dolele092-source/battlenetlogin/releases)
+
+> **첫 실행 안내**: 개인 빌드 실행 파일(미서명) 특성상 처음 실행 시 Windows SmartScreen 경고가 뜰 수 있습니다. 이 경우 **`추가 정보` → `실행`**을 한 번 눌러주시면 이후부터는 바로 실행됩니다. 직접 소스를 확인해 실행하고 싶다면 아래 Python 설치 방법을 사용하세요.
+
+## 설치 및 실행 (소스 / Python 패키지)
 
 친구에게는 프로젝트 소스나 GitHub 저장소 링크를 공유하세요. Python 패키지로 설치하면 미서명 실행 파일을 다운로드할 때 발생하는 Windows SmartScreen 경고를 피할 수 있습니다. 압축한 소스는 수십 KB 수준이라 공유하기 쉽고, 누구나 코드를 확인할 수 있습니다. 실행에 필요한 라이브러리는 설치 과정에서 내려받습니다.
 
