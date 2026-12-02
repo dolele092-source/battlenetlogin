@@ -1,0 +1,127 @@
+name: Build & Release Windows Executable
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Test & Build Windows EXE
+    runs-on: windows-latest
+    outputs:
+      artifact_id: ${{ steps.upload_unsigned.outputs.artifact-id }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev,build]"
+
+      - name: Run unit and UI tests
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python -m pytest -v
+
+      - name: Build BattleNetLoginSwitcher.exe
+        shell: pwsh
+        run: |
+          pyinstaller --noconfirm --clean BattleNetLoginSwitcher.spec
+          Get-Item dist\BattleNetLoginSwitcher.exe | Select-Object FullName, Length
+
+      - name: Smoke-test packaged executable
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          $p = Start-Process -FilePath .\dist\BattleNetLoginSwitcher.exe -ArgumentList "--smoke-test" -Wait -PassThru
+          Write-Host "Smoke-test exit code: $($p.ExitCode)"
+          if ($p.ExitCode -ne 0) { exit $p.ExitCode }
+
+      - name: Generate SHA-256 checksum
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash -Path dist\BattleNetLoginSwitcher.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  BattleNetLoginSwitcher.exe" | Set-Content -Path dist\BattleNetLoginSwitcher.exe.sha256 -Encoding ascii
+          Get-Content dist\BattleNetLoginSwitcher.exe.sha256
+
+      - name: Upload unsigned build artifact
+        id: upload_unsigned
+        uses: actions/upload-artifact@v4
+        with:
+          name: BattleNetLoginSwitcher-unsigned
+          path: |
+            dist/BattleNetLoginSwitcher.exe
+            dist/BattleNetLoginSwitcher.exe.sha256
+          if-no-files-found: error
+
+  release:
+    name: Sign & Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download unsigned artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: BattleNetLoginSwitcher-unsigned
+          path: release-assets
+
+      - name: Sign executable with SignPath Foundation (when configured)
+        id: signpath
+        if: ${{ secrets.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORG_ID != '' }}
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORG_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'battlenetlogin' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          github-artifact-id: ${{ needs.build.outputs.artifact_id || '' }}
+          wait-for-completion: true
+          output-artifact-directory: signed-assets
+
+      - name: Prepare final release files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path final-assets | Out-Null
+          if (Test-Path "signed-assets\BattleNetLoginSwitcher.exe") {
+            Copy-Item "signed-assets\BattleNetLoginSwitcher.exe" "final-assets\BattleNetLoginSwitcher.exe" -Force
+          } else {
+            Copy-Item "release-assets\BattleNetLoginSwitcher.exe" "final-assets\BattleNetLoginSwitcher.exe" -Force
+          }
+          $hash = (Get-FileHash -Path final-assets\BattleNetLoginSwitcher.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  BattleNetLoginSwitcher.exe" | Set-Content -Path final-assets\BattleNetLoginSwitcher.exe.sha256 -Encoding ascii
+
+      - name: Create or update GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          $exists = $true
+          gh release view $env:TAG_NAME *> $null
+          if ($LASTEXITCODE -ne 0) { $exists = $false }
+          if ($exists) {
+            gh release upload $env:TAG_NAME final-assets\BattleNetLoginSwitcher.exe final-assets\BattleNetLoginSwitcher.exe.sha256 --clobber
+          } else {
+            gh release create $env:TAG_NAME final-assets\BattleNetLoginSwitcher.exe final-assets\BattleNetLoginSwitcher.exe.sha256 --title "$env:TAG_NAME - Battle.net 계정 전환기" --generate-notes
+          }

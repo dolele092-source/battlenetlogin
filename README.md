@@ -87,3 +87,10 @@ python -m venv .venv
 ```
 
 스모크 테스트는 임시 저장소에서 창과 Windows UI Automation을 초기화하고 성공하면 종료 코드 `0`을 반환합니다.
+
+## 코드 서명 정책 (Code Signing Policy) & 라이선스
+
+- **라이선스**: [MIT License](LICENSE)
+- **코드 서명 정책**: [SECURITY.md](SECURITY.md)
+- 본 오픈소스 프로젝트의 무료 코드 서명은 [SignPath.io](https://signpath.io/)에서 제공하며, 인증서는 [SignPath Foundation](https://signpath.org/)에서 발급합니다.
+- 모든 릴리스 바이너리는 GitHub Actions(`.github/workflows/build-and-release.yml`)를 통해 공개 소스에서 자동 빌드되며, 사용자의 Battle.net 자격 증명과 세션 데이터는 외부 서버로 전송되지 않고 사용자 PC 내부(Windows DPAPI 암호화)에만 보관됩니다.
