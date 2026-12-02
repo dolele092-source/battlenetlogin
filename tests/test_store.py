@@ -1,0 +1,74 @@
+import json
+import pytest
+from bnet_switcher.core import store as store_module
+from bnet_switcher.core.models import Account, AppSettings
+from bnet_switcher.core.store import AccountStore
+
+
+class CryptoStub:
+    pass
+
+
+def test_crud_and_duplicate(tmp_path):
+    store = AccountStore(tmp_path)
+    account = store.add_account(Account.create("A", "a@example.com"))
+    with pytest.raises(ValueError):
+        store.add_account(Account.create("Again", "A@EXAMPLE.COM"))
+    account.memo = "note"
+    store.update_account(account)
+    assert store.get_account(account.id).memo == "note"
+    assert store.delete_account(account.id)
+    assert store.list_accounts() == []
+
+
+def test_password_stored_encrypted(tmp_path, monkeypatch):
+    monkeypatch.setattr(store_module, "protect_str", lambda s: b"ENC:" + s.encode())
+    monkeypatch.setattr(store_module, "unprotect_str", lambda b: b[4:].decode())
+    store = AccountStore(tmp_path)
+    account = Account.create("A", "a@example.com")
+    store.set_password(account, "super-secret")
+    store.add_account(account)
+    assert store.get_password(account) == "super-secret"
+    assert "super-secret" not in store.accounts_path.read_text(encoding="utf-8")
+
+
+def test_battletag_defaults_empty_for_old_accounts_and_updates_existing_account(tmp_path):
+    store = AccountStore(tmp_path)
+    store.accounts_path.write_text(json.dumps([
+        {"id": "old", "nickname": "Legacy", "email": "legacy@example.com", "memo": "keep"},
+    ]), encoding="utf-8")
+    assert store.get_account("old").battletag == ""
+    assert store.set_battletag("missing", "Unused#1234") is None
+    updated = store.set_battletag("old", "홍길동#12345")
+    assert updated.battletag == "홍길동#12345"
+    assert updated.memo == "keep"
+    assert AccountStore(tmp_path).get_account("old") == updated
+
+
+def test_excluded_defaults_false_for_legacy_account_and_persists(tmp_path):
+    store = AccountStore(tmp_path)
+    store.accounts_path.write_text(json.dumps([
+        {"id": "old", "nickname": "Legacy", "email": "legacy@example.com", "memo": "keep"},
+    ]), encoding="utf-8")
+    assert not store.get_account("old").excluded
+    assert store.set_excluded("missing", True) is None
+    updated = store.set_excluded("old", True)
+    assert updated.excluded and updated.memo == "keep"
+    assert AccountStore(tmp_path).get_account("old") == updated
+    assert not store.set_excluded("old", False).excluded
+
+
+def test_nested_saved_emails(tmp_path):
+    config = tmp_path / "Battle.net.config"
+    config.write_text(json.dumps({"Client": {"SavedAccountNames": "a@x, b@x"}}), encoding="utf-8")
+    store = AccountStore(tmp_path / "store")
+    assert [a.email for a in store.import_saved_emails(config)] == ["a@x", "b@x"]
+    assert store.import_saved_emails(config) == []
+    assert store.import_saved_emails(tmp_path / "missing") == []
+
+
+def test_settings_persistence(tmp_path):
+    store = AccountStore(tmp_path)
+    settings = AppSettings(bnet_install_dir="abc", login_timeout_sec=44)
+    store.save_settings(settings)
+    assert store.load_settings() == settings

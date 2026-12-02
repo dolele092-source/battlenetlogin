@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "battlenet-login-switcher"
+version = "1.0.0"
+description = "Manage and switch between Battle.net accounts on Windows"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "PySide6>=6.7",
+    "psutil>=6.0",
+    'pywinauto>=0.6.8; platform_system == "Windows"',
+    "openpyxl>=3.1",
+    "msoffcrypto-tool>=5.4",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+build = ["pyinstaller>=6.10"]
+
+[project.gui-scripts]
+bnet-switcher = "bnet_switcher.main:main"
+
+[project.scripts]
+bnet-switcher-cli = "bnet_switcher.main:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+bnet_switcher = ["assets/*.ico", "assets/*.png"]
